@@ -1,0 +1,37 @@
+{
+  "name": "magpie-doubao-work-bridge",
+  "version": "0.5.0",
+  "description": "把豆包工作会话接入 Magpie 的轻量插件：绑定工作区项目、列出会话、读取消息、发送消息并查询最新回复。",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "mcp",
+    "doubao",
+    "doubao-work",
+    "conversation-bridge"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/min/*.test.mjs"
+  },
+  "magpie": {
+    "name": "豆包工作会话桥",
+    "maxConcurrency": 1,
+    "summary": {
+      "zh": "只暴露项目绑定、会话列表、消息读取、消息发送和状态查询 5 个工具；返回只含豆包会话与消息，不暴露桥接内部状态。"
+    }
+  }
+}
