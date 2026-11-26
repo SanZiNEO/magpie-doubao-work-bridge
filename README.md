@@ -182,7 +182,6 @@ magpie-doubao-work-bridge/
 │   └── vendor/auth/lib/       登录底座：会话、Cookie、SQLite、DPAPI、保管库
 ├── test/min/                  单元测试
 ├── example/                   参考项目副本，用于对照
-├── IMPLEMENTATION.md          实现指引
 ├── LICENSE
 └── README.md
 ```
