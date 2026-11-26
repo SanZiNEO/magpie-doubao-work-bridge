@@ -374,6 +374,28 @@ export async function listProjects(session, { signal } = {}) {
   })
 }
 
+export async function findProjectsByWorkspace(session, { workspace, signal } = {}) {
+  let info
+  try {
+    info = workspaceInfo(workspace)
+  } catch (error) {
+    throw asInvalidWorkspace(error)
+  }
+
+  const { projects, device } = await listProjects(session, { signal })
+  const matches = projects
+    .filter((project) =>
+      projectWorkspaceMatches(project, info.workspace, device.id, process.platform, device.name),
+    )
+    .sort((left, right) => String(left.name).localeCompare(String(right.name), 'zh-Hans-CN'))
+
+  return {
+    workspace: info.workspace,
+    device: { id: device.id, name: device.name },
+    projects: matches,
+  }
+}
+
 export async function createProject(
   session,
   {

@@ -146,6 +146,20 @@ export function modelAlias(value) {
   return String(value ?? "").trim().replace(/^doubao[-_]/i, "")
 }
 
+export function isDefaultModelId(value) {
+  return modelCompareKey(value) === modelCompareKey(DEFAULT_MODEL)
+}
+
+export function defaultEffortFor(modelId, levels, fallback) {
+  const hasMax =
+    levels instanceof Map
+      ? levels.has("max")
+      : Array.isArray(levels)
+        ? levels.includes("max") || levels.includes(7)
+        : Boolean(levels && typeof levels === "object" && levels.max !== undefined)
+  return isDefaultModelId(modelId) && hasMax ? "max" : fallback
+}
+
 function normalizeLevels(source) {
   if (Array.isArray(source)) {
     const levels = {}
@@ -310,10 +324,20 @@ export function resolveTaskModel(catalog, requested = DEFAULT_MODEL, effort = ""
   }
 
   if (!matches.length) {
-    throw new BridgeError("model_not_found", `没有找到模型 ${wanted}。`, {
-      retryable: false,
-      model: wanted,
-    })
+    const available = [...new Set(records.map((record) => {
+      const entry = record.entry || {}
+      const upstream = String(entry.upstream_id ?? entry.id ?? record.catalogId ?? "")
+      return String(entry.alias ?? entry.task_model_id ?? modelAlias(upstream) ?? "").trim()
+    }).filter(Boolean))].slice(0, 20)
+    throw new BridgeError(
+      "model_not_found",
+      `没有找到模型 ${wanted}${available.length ? `（可用：${available.join("、")}）` : ""}。`,
+      {
+        retryable: false,
+        model: wanted,
+        available_models: available,
+      },
+    )
   }
   if (matches.length > 1) {
     throw new BridgeError("model_ambiguous", `模型 ${wanted} 匹配到 ${matches.length} 个目录条目，无法唯一确定。`, {
@@ -607,7 +631,9 @@ export default {
   PERMISSION_ASK_ON_RISK,
   DEFAULT_MODEL,
   buildTaskBody,
+  defaultEffortFor,
   fallbackCatalog,
+  isDefaultModelId,
   modelAlias,
   projectContext,
   resolveTaskModel,

@@ -1,7 +1,14 @@
 import os from "node:os"
 import { randomUUID } from "node:crypto"
-import { DEFAULT_MODEL, buildTaskBody, resolveTaskModel } from "./body.mjs"
-import { ensureProject } from "./projects.mjs"
+import {
+  DEFAULT_MODEL,
+  buildTaskBody,
+  defaultEffortFor,
+  isDefaultModelId,
+  modelAlias,
+  resolveTaskModel,
+} from "./body.mjs"
+import { ensureProject, sameWorkspace } from "./projects.mjs"
 
 const IM_CONTENT_TYPE = "application/json; encoding=utf-8"
 const IM_TIMEOUT_MS = 15_000
@@ -11,6 +18,22 @@ const DEFAULT_CONVERSATION_LIMIT = 20
 const MAX_CONVERSATION_LIMIT = 100
 const MAX_PAGES = 100
 const LAST_MESSAGE_PREVIEW = 160
+const HISTORY_PAGE_LIMIT = 50
+const HISTORY_MAX_PAGES = 100
+const HISTORY_CACHE_TTL_MS = 15_000
+const HISTORY_CACHE_MAX = 20
+const HISTORY_UPLINK_KEY = "pull_singe_chain_uplink_body"
+
+const HISTORY_EFFORT_NAMES = {
+  3: "low",
+  4: "medium",
+  5: "high",
+  6: "xhigh",
+  7: "max",
+  8: "auto",
+}
+
+const historyCache = new Map()
 
 const BODY_BLOCK_KEYS = new Set(["text_block", "markdown_block", "code_block"])
 const STEP_BLOCK_KINDS = new Map([
@@ -349,7 +372,7 @@ function messageContent(message) {
     steps.push({ kind, title, text })
   }
 
-  return { text: texts.at(-1) || "", steps }
+  return { text: texts.join("\n\n"), steps }
 }
 
 function roleOf(message) {
@@ -387,6 +410,243 @@ function sortMessages(messages) {
     const b = messageOrder(right)
     return a < b ? -1 : a > b ? 1 : 0
   })
+}
+
+function messageIndexValue(message) {
+  const value = message?.index_in_conv ?? message?.index_in_thread
+  if (value === undefined || value === null || value === "") return null
+  try {
+    return BigInt(String(value).trim())
+  } catch {
+    return null
+  }
+}
+
+function historyMessageKey(message, conversationId) {
+  const id = String(message?.message_id ?? "").trim()
+  if (id) return `id:${id}`
+  const owner = String(message?.conversation_id ?? conversationId ?? "")
+  const index = String(message?.index_in_conv ?? message?.index_in_thread ?? "")
+  return `idx:${owner}|${index}`
+}
+
+function mergeHistoryMessages(entry, messages, conversationId, { overwrite = false } = {}) {
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || typeof message !== "object") continue
+    const key = historyMessageKey(message, conversationId)
+    if (overwrite || !entry.messages.has(key)) entry.messages.set(key, message)
+  }
+}
+
+function historyBound(entry, pick) {
+  let found = null
+  for (const message of entry.messages.values()) {
+    const index = messageIndexValue(message)
+    if (index === null) continue
+    if (found === null || pick(index, found)) found = index
+  }
+  return found
+}
+
+function historyAnchorValue(index) {
+  if (index === null) return 0
+  return index <= BigInt(Number.MAX_SAFE_INTEGER) && index >= BigInt(Number.MIN_SAFE_INTEGER)
+    ? Number(index)
+    : String(index)
+}
+
+function historyCacheGet(conversationId, now = Date.now()) {
+  const entry = historyCache.get(conversationId)
+  if (!entry) return null
+  if (now - entry.cachedAt > HISTORY_CACHE_TTL_MS) {
+    historyCache.delete(conversationId)
+    return null
+  }
+  historyCache.delete(conversationId)
+  historyCache.set(conversationId, entry)
+  return entry
+}
+
+function historyCacheSet(conversationId, entry, now = Date.now()) {
+  entry.cachedAt = now
+  historyCache.delete(conversationId)
+  historyCache.set(conversationId, entry)
+  while (historyCache.size > HISTORY_CACHE_MAX) {
+    historyCache.delete(historyCache.keys().next().value)
+  }
+}
+
+async function requestHistoryPage(session, conversationId, { direction, anchorIndex, signal } = {}) {
+  const downlink = await imRequest(
+    session,
+    "/im/chain/single",
+    3100,
+    HISTORY_UPLINK_KEY,
+    {
+      conversation_id: conversationId,
+      anchor_index: anchorIndex,
+      conversation_type: 3,
+      direction,
+      limit: HISTORY_PAGE_LIMIT,
+      ext: {},
+      filter: { index_list: [] },
+      evaluate_ab_params: "",
+      evaluate_common_params: "",
+    },
+    { signal },
+  )
+  const chain = downlink?.pull_singe_chain_downlink_body
+  if (!chain || !Array.isArray(chain.messages)) {
+    throw errorOf("im_invalid_response", "豆包会话历史响应格式异常。", { retryable: true })
+  }
+  const messages = chain.messages
+  return {
+    messages,
+    hasMore:
+      chain.has_more === false
+        ? false
+        : chain.has_more === true || messages.length >= HISTORY_PAGE_LIMIT,
+  }
+}
+
+async function fetchConversationHistory(session, conversationId, { signal } = {}) {
+  let entry = historyCacheGet(conversationId)
+  const hadCache = Boolean(entry)
+  const wasComplete = entry?.complete === true
+  const previousNewest = entry
+    ? historyBound(entry, (index, found) => index > found)
+    : null
+  if (!entry) entry = { messages: new Map(), complete: false, cachedAt: 0 }
+
+  let pages = 0
+  const nextPage = async (direction, anchorIndex) => {
+    if (pages >= HISTORY_MAX_PAGES) {
+      throw errorOf(
+        "history_too_long",
+        `豆包会话 ${conversationId} 的历史超过 ${HISTORY_MAX_PAGES} 页，无法读取完整轮次。`,
+        { retryable: false, conversation_id: conversationId, pages: HISTORY_MAX_PAGES },
+      )
+    }
+    pages += 1
+    return requestHistoryPage(session, conversationId, { direction, anchorIndex, signal })
+  }
+
+  const latest = await nextPage(3, 0)
+  mergeHistoryMessages(entry, latest.messages, conversationId, { overwrite: true })
+  let latestMin = null
+  for (const message of latest.messages) {
+    const index = messageIndexValue(message)
+    if (index === null) continue
+    if (latestMin === null || index < latestMin) latestMin = index
+  }
+
+  if (!latest.messages.length) {
+    entry.complete = true
+  } else if (!latest.hasMore) {
+    entry.complete = true
+  } else if (!hadCache) {
+    entry.complete = false
+  } else if (previousNewest !== null && latestMin !== null && latestMin <= previousNewest) {
+    entry.complete = wasComplete
+  } else {
+    entry.messages.clear()
+    mergeHistoryMessages(entry, latest.messages, conversationId, { overwrite: true })
+    entry.complete = false
+  }
+
+  if (!entry.complete) {
+    let anchor = historyBound(entry, (index, found) => index < found)
+    if (anchor === null) {
+      entry.complete = false
+    } else {
+      for (;;) {
+        const page = await nextPage(1, historyAnchorValue(anchor))
+        if (!page.messages.length) {
+          entry.complete = true
+          break
+        }
+        mergeHistoryMessages(entry, page.messages, conversationId)
+        if (!page.hasMore) {
+          entry.complete = true
+          break
+        }
+
+        let pageMin = null
+        for (const message of page.messages) {
+          const index = messageIndexValue(message)
+          if (index === null) continue
+          if (pageMin === null || index < pageMin) pageMin = index
+        }
+        if (pageMin === null || pageMin >= anchor) {
+          entry.complete = false
+          break
+        }
+        anchor = pageMin
+        if (pageMin <= 0n) {
+          entry.complete = true
+          break
+        }
+      }
+    }
+  }
+
+  historyCacheSet(conversationId, entry)
+  return entry
+}
+
+function turnsFromHistory(messages) {
+  const turns = []
+  let current = null
+  for (const raw of messages) {
+    const message = normalizeMessage(raw)
+    if (message.role === "user") {
+      current = {
+        turn: turns.length + 1,
+        message,
+        replies: [],
+        status: "unknown",
+      }
+      turns.push(current)
+      continue
+    }
+    if (message.role !== "assistant" || !current) continue
+    current.replies.push(message)
+    current.status = statusOf(raw)
+  }
+  return turns
+}
+
+export async function readConversationTurns(session, conversationId, { signal } = {}) {
+  await ready(session, signal)
+  const id = String(conversationId || "").trim()
+  if (!id) throw errorOf("invalid_conversation_id", "conversation_id 不能为空。", { retryable: false })
+
+  const entry = await fetchConversationHistory(session, id, { signal })
+  if (entry.complete !== true) {
+    throw errorOf(
+      "history_incomplete",
+      `豆包会话 ${id} 的历史没有读到最早一页，无法保证轮号稳定。`,
+      {
+        retryable: true,
+        conversation_id: id,
+        message_count: entry.messages.size,
+      },
+    )
+  }
+  const messages = sortMessages([...entry.messages.values()])
+  const oldest = messages.length ? messageIndexValue(messages[0]) : null
+  const newest = messages.length ? messageIndexValue(messages.at(-1)) : null
+  return {
+    turns: turnsFromHistory(messages),
+    complete: entry.complete === true,
+    messageCount: messages.length,
+    oldestIndex: oldest === null ? "" : String(oldest),
+    newestIndex: newest === null ? "" : String(newest),
+  }
+}
+
+export function resetConversationCache() {
+  historyCache.clear()
 }
 
 function projectIdOf(conversation) {
@@ -764,11 +1024,132 @@ async function resolveModel(session, model, effort, signal) {
       catalog = null
     }
   }
-  return resolveTaskModel(catalog, model || DEFAULT_MODEL, effort)
+  const wantedEffort = String(effort || "").trim()
+  const selected = resolveTaskModel(catalog, model || DEFAULT_MODEL, wantedEffort)
+  if (!wantedEffort) {
+    const preferred = defaultEffortFor(selected.id, selected.levels, selected.effort)
+    if (preferred !== selected.effort && selected.levels?.[preferred] !== undefined) {
+      selected.effort = preferred
+      selected.level = selected.levels[preferred]
+    }
+  }
+  return selected
 }
 
-async function readConversationData(session, conversationId, { signal } = {}) {
-  await ready(session, signal)
+function catalogEntries(catalog) {
+  if (catalog instanceof Map) {
+    return [...catalog.entries()].map(([key, entry]) => ({
+      catalogId: String(key),
+      entry: entry || {},
+    }))
+  }
+  if (Array.isArray(catalog)) {
+    return catalog.map((entry, index) => ({
+      catalogId: String(entry?.id ?? entry?.upstream_id ?? index),
+      entry: entry || {},
+    }))
+  }
+  if (catalog && typeof catalog === "object") {
+    return Object.entries(catalog).map(([key, entry]) => ({
+      catalogId: key,
+      entry: entry || {},
+    }))
+  }
+  return []
+}
+
+function normalizedEfforts(source) {
+  const levels = {}
+  if (Array.isArray(source)) {
+    for (const item of source) {
+      const name = typeof item === "string"
+        ? item.trim()
+        : HISTORY_EFFORT_NAMES[Number(item)]
+      if (name && levels[name] === undefined) {
+        levels[name] = typeof item === "number"
+          ? item
+          : HISTORY_EFFORT_NAMES[name] ?? null
+      }
+    }
+    return levels
+  }
+  if (source && typeof source === "object") {
+    for (const [name, level] of Object.entries(source)) {
+      if (name) levels[name] = level
+    }
+  }
+  return levels
+}
+
+export async function listModels(session, { refresh = false, signal } = {}) {
+  if (!session || typeof session.models !== "function") {
+    throw errorOf("model_catalog_unavailable", "没有可用的豆包模型目录。", { retryable: true })
+  }
+
+  let catalog
+  try {
+    catalog = await session.models(signal, refresh === true)
+  } catch (error) {
+    if (error instanceof ConversationError) throw error
+    if (error?.signIn || error?.status === 401 || error?.status === 403) throw error
+    throw errorOf("model_catalog_unavailable", `读取豆包模型目录失败：${shortMessage(error)}`, {
+      retryable: true,
+      cause: error,
+    })
+  }
+
+  const models = []
+  const seen = new Set()
+  for (const record of catalogEntries(catalog)) {
+    const entry = record.entry
+    const rawId = String(entry.id ?? entry.upstream_id ?? record.catalogId ?? "").trim()
+    const id = modelAlias(rawId)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+
+    const levels = normalizedEfforts(
+      entry.levels ?? entry.efforts ?? entry.reasoning_efforts,
+    )
+    const efforts = Object.keys(levels)
+    const rawDefault = entry.defaultEffort ?? entry.default_effort
+    const catalogDefault = (
+      typeof rawDefault === "number"
+        ? HISTORY_EFFORT_NAMES[rawDefault] ?? String(rawDefault)
+        : String(rawDefault ?? "")
+    ).trim()
+    const fallback = catalogDefault ||
+      (efforts.includes("medium") ? "medium" : efforts[0] ?? "")
+    const rate = entry.rate === undefined || entry.rate === null || entry.rate === ""
+      ? null
+      : Number(entry.rate)
+    const model = {
+      id,
+      name: String(entry.name ?? entry.label ?? id),
+      efforts,
+      default_effort: defaultEffortFor(id, levels, fallback),
+      context: Number(entry.context ?? entry.window ?? 0) || 0,
+      recommended: isDefaultModelId(id) || entry.recommended === true,
+      free: entry.free === true || rate === 0,
+      rate_text: String(entry.rateText ?? entry.rate_text ?? entry.tag ?? ""),
+    }
+    if (rate !== null && Number.isFinite(rate)) model.rate = rate
+    models.push(model)
+  }
+
+  if (!models.length) {
+    throw errorOf("model_catalog_unavailable", "豆包模型目录为空。", { retryable: true })
+  }
+
+  return models.sort((left, right) => {
+    if (left.recommended !== right.recommended) return left.recommended ? -1 : 1
+    const leftRate = Number.isFinite(left.rate) ? left.rate : Infinity
+    const rightRate = Number.isFinite(right.rate) ? right.rate : Infinity
+    if (leftRate !== rightRate) return leftRate - rightRate
+    return left.name.localeCompare(right.name, "en") || left.id.localeCompare(right.id, "en")
+  })
+}
+
+async function fetchConversationInfo(session, conversationId, messageCount, { signal } = {}) {
   const id = String(conversationId || "").trim()
   if (!id) throw errorOf("invalid_conversation_id", "conversation_id 不能为空。", { retryable: false })
 
@@ -779,7 +1160,7 @@ async function readConversationData(session, conversationId, { signal } = {}) {
     "batch_get_conv_info_uplink_body",
     {
       conversation_id: [id],
-      option: { recent_message_count_per_conv: READ_MESSAGE_LIMIT },
+      option: { recent_message_count_per_conv: messageCount },
       ext: {},
     },
     { signal },
@@ -798,6 +1179,22 @@ async function readConversationData(session, conversationId, { signal } = {}) {
     })
   }
 
+  return conversation
+}
+
+export async function readConversationInfo(session, conversationId, { signal } = {}) {
+  await ready(session, signal)
+  return fetchConversationInfo(session, conversationId, 1, { signal })
+}
+
+async function readConversationData(session, conversationId, { signal } = {}) {
+  await ready(session, signal)
+  const conversation = await fetchConversationInfo(
+    session,
+    conversationId,
+    READ_MESSAGE_LIMIT,
+    { signal },
+  )
   const rawMessages = sortMessages(conversation.messages)
   return {
     rawMessages,
@@ -805,9 +1202,23 @@ async function readConversationData(session, conversationId, { signal } = {}) {
   }
 }
 
-export async function listConversations(session, { projectId = "", limit = DEFAULT_CONVERSATION_LIMIT, signal } = {}) {
+export async function listConversations(
+  session,
+  {
+    projectId = "",
+    projectIds = [],
+    limit = DEFAULT_CONVERSATION_LIMIT,
+    signal,
+  } = {},
+) {
   await ready(session, signal)
   const wantedProject = String(projectId || "").trim()
+  const wantedProjects = new Set(wantedProject ? [wantedProject] : [])
+  const extraProjects = Array.isArray(projectIds) ? projectIds : (projectIds ? [projectIds] : [])
+  for (const value of extraProjects) {
+    const id = String(value || "").trim()
+    if (id) wantedProjects.add(id)
+  }
   const wantedLimit = normalizeLimit(limit)
   const conversations = []
   const seen = new Set()
@@ -846,7 +1257,7 @@ export async function listConversations(session, { projectId = "", limit = DEFAU
       if (!id || seen.has(id)) continue
       seen.add(id)
       const project = projectIdOf(conversation)
-      if (wantedProject && project !== wantedProject) continue
+      if (wantedProjects.size && !wantedProjects.has(project)) continue
 
       const messages = conversationMessages(conversation, cell)
       const last = messages.at(-1) ? normalizeMessage(messages.at(-1)) : null
@@ -935,13 +1346,80 @@ export async function sendMessage(
   let workspacePath = String(workspace || "").trim()
   let project = null
 
-  if (!conversation && (wantedProject || workspacePath)) {
+  if (!conversation) {
+    if (!wantedProject && !workspacePath) {
+      throw errorOf(
+        "workspace_required",
+        "新建豆包会话需要工作区：请传 workspace 绝对路径或已有 projectId。",
+        { retryable: false },
+      )
+    }
     project = await ensureProject(session, {
       projectId: wantedProject,
       workspace: workspacePath,
       signal,
     })
     workspacePath = projectWorkspace(project, workspacePath)
+    if (!workspacePath) {
+      throw errorOf(
+        "workspace_required",
+        `项目 ${wantedProject || String(project?.id || "")} 没有可用工作区。`,
+        { retryable: false, project_id: String(project?.id || wantedProject || "") },
+      )
+    }
+  } else if (workspacePath) {
+    const info = await readConversationInfo(session, conversation, { signal })
+    const linkedProject = projectIdOf(info)
+    if (linkedProject) {
+      if (wantedProject && wantedProject !== linkedProject) {
+        throw errorOf(
+          "conversation_project_mismatch",
+          `会话 ${conversation} 属于项目 ${linkedProject}，与传入的 projectId ${wantedProject} 不一致。`,
+          {
+            retryable: false,
+            conversation_id: conversation,
+            conversation_project_id: linkedProject,
+            project_id: wantedProject,
+          },
+        )
+      }
+      try {
+        project = await ensureProject(session, {
+          projectId: linkedProject,
+          workspace: workspacePath,
+          signal,
+        })
+      } catch (error) {
+        if (error?.code === "project_workspace_mismatch") {
+          throw errorOf(
+            "conversation_workspace_mismatch",
+            `会话 ${conversation} 所属项目 ${linkedProject} 没有绑定工作区 ${workspacePath}。`,
+            {
+              retryable: false,
+              conversation_id: conversation,
+              project_id: linkedProject,
+              workspace: workspacePath,
+              cause: error,
+            },
+          )
+        }
+        throw error
+      }
+      const actualWorkspace = projectWorkspace(project, "")
+      if (!actualWorkspace || !sameWorkspace(actualWorkspace, workspacePath)) {
+        throw errorOf(
+          "conversation_workspace_mismatch",
+          `会话 ${conversation} 所属项目 ${linkedProject} 没有绑定工作区 ${workspacePath}。`,
+          {
+            retryable: false,
+            conversation_id: conversation,
+            project_id: linkedProject,
+            workspace: workspacePath,
+          },
+        )
+      }
+      workspacePath = actualWorkspace
+    }
   } else if (conversation && wantedProject) {
     project = {
       id: wantedProject,
@@ -999,6 +1477,10 @@ export async function sendMessage(
 export default {
   latestAssistantMessage,
   listConversations,
+  listModels,
   readConversation,
+  readConversationInfo,
+  readConversationTurns,
+  resetConversationCache,
   sendMessage,
 }

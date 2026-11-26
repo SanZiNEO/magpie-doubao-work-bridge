@@ -12,17 +12,17 @@ const MAX_NAME_CHARS = 80
 const MAX_ID_CHARS = 31
 const MAX_MODEL_CHARS = 100
 const MAX_EFFORT_CHARS = 40
-const MESSAGE_PREVIEW_CHARS = 500
-const STEP_PREVIEW_CHARS = 200
+const MESSAGE_PREVIEW_CHARS = 200
 const ID_PATTERN = /^[1-9]\d{0,30}$/
 const STATUSES = new Set(["running", "completed", "failed", "cancelled", "unknown"])
 
 const DESCRIPTIONS = Object.freeze({
   project_ensure: "确保工作区对应一个豆包项目；已存在则复用，不存在则创建并回读确认。",
-  conversation_list: "列出豆包工作会话，可按项目过滤，按最近更新时间排序。",
-  conversation_messages: "读取指定会话的消息，只返回最终正文和中间步骤。",
+  conversation_list: "列出豆包工作会话，可按项目或工作区过滤，按最近更新时间排序。",
+  conversation_messages: "按轮概览会话消息，或读取指定轮的完整消息和回复。",
   message_send: "向指定会话发送消息；不传会话时新建，发送后立即返回。",
   message_status: "查询会话最新 assistant 回复的状态和内容。",
+  model_list: "列出当前账号可用的豆包工作模型、推理强度和默认模型。",
 })
 
 const SCHEMAS = Object.freeze({
@@ -49,6 +49,10 @@ const SCHEMAS = Object.freeze({
         type: "string",
         description: "可选的项目 ID。",
       },
+      workspace: {
+        type: "string",
+        description: "可选的工作区绝对路径；只列出匹配该工作区的项目下的会话。",
+      },
       limit: {
         type: "integer",
         minimum: 1,
@@ -67,12 +71,26 @@ const SCHEMAS = Object.freeze({
         type: "string",
         description: "豆包会话 ID。",
       },
+      turn: {
+        type: "integer",
+        minimum: 1,
+        description: "可选；指定轮号，返回该轮完整消息和回复。",
+      },
+      from_turn: {
+        type: "integer",
+        minimum: 1,
+        description: "可选；概览起始轮号。",
+      },
+      to_turn: {
+        type: "integer",
+        minimum: 1,
+        description: "可选；概览结束轮号。",
+      },
       limit: {
         type: "integer",
         minimum: 1,
         maximum: MAX_LIMIT,
-        default: DEFAULT_LIMIT,
-        description: "最多返回最近多少条消息。",
+        description: "概览最多返回多少轮，默认 20。",
       },
     },
   },
@@ -123,6 +141,17 @@ const SCHEMAS = Object.freeze({
       },
     },
   },
+  model_list: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      refresh: {
+        type: "boolean",
+        default: false,
+        description: "可选；是否强制刷新模型目录。",
+      },
+    },
+  },
 })
 
 function invalidArgument(message) {
@@ -157,6 +186,28 @@ function limitArg(value) {
   return limit
 }
 
+function turnArg(value, name) {
+  if (value === undefined || value === null || value === "") return null
+  if (typeof value !== "number" && typeof value !== "string") {
+    throw invalidArgument(`${name} 必须是正整数`)
+  }
+  const turn = Number(value)
+  if (!Number.isSafeInteger(turn) || turn < 1) {
+    throw invalidArgument(`${name} 必须是正整数`)
+  }
+  return turn
+}
+
+function hasValue(value) {
+  return value !== undefined && value !== null && value !== ""
+}
+
+function booleanArg(value, name) {
+  if (!hasValue(value)) return false
+  if (typeof value !== "boolean") throw invalidArgument(`${name} 必须是布尔值`)
+  return value
+}
+
 function textValue(value) {
   return value === undefined || value === null ? "" : String(value)
 }
@@ -182,24 +233,23 @@ function sanitizeMessage(message) {
 }
 
 function clipText(value, limit) {
-  const text = textValue(value)
-  return text.length > limit ? `${text.slice(0, Math.max(0, limit - 1))}…` : text
+  const chars = [...textValue(value)]
+  return chars.length > limit ? `${chars.slice(0, Math.max(0, limit - 1)).join("")}…` : chars.join("")
 }
 
-function sanitizeMessageSummary(message) {
-  if (!message || typeof message !== "object") return null
-  return {
-    message_id: textValue(message.message_id),
-    role: textValue(message.role),
-    text: clipText(message.text, MESSAGE_PREVIEW_CHARS),
-    steps: Array.isArray(message.steps)
-      ? message.steps.map((step) => {
-          const value = sanitizeStep(step)
-          return value ? { ...value, text: clipText(value.text, STEP_PREVIEW_CHARS) } : null
-        }).filter(Boolean)
-      : [],
-    at: textValue(message.at),
-  }
+function previewText(value) {
+  const chars = [...textValue(value)]
+  if (chars.length <= MESSAGE_PREVIEW_CHARS) return chars.join("")
+  return `${chars.slice(0, MESSAGE_PREVIEW_CHARS).join("")}…`
+}
+
+function replyPreview(replies) {
+  return previewText(
+    replies
+      .map((reply) => textValue(reply?.text))
+      .filter((text) => text.trim())
+      .join("\n\n"),
+  )
 }
 
 function sanitizeLastMessage(message) {
@@ -222,6 +272,43 @@ function sanitizeConversation(conversation) {
   }
 }
 
+function finiteNumber(value) {
+  if (value === undefined || value === null || value === "") return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+function sanitizeModel(model) {
+  const value = model && typeof model === "object" ? model : {}
+  const result = {
+    id: textValue(value.id),
+    name: textValue(value.name),
+    efforts: Array.isArray(value.efforts) ? value.efforts.map(textValue) : [],
+    default_effort: textValue(value.default_effort),
+    recommended: value.recommended === true,
+  }
+  const context = finiteNumber(value.context)
+  if (context !== null) result.context = context
+  const rate = finiteNumber(value.rate)
+  if (rate !== null) result.rate = rate
+  if (typeof value.free === "boolean") result.free = value.free
+  if (value.rate_text !== undefined && value.rate_text !== null) {
+    result.rate_text = textValue(value.rate_text)
+  }
+  return result
+}
+
+function sanitizeTurn(value, fallbackTurn) {
+  const turn = value && typeof value === "object" ? value : {}
+  const number = Number.isSafeInteger(turn.turn) && turn.turn > 0 ? turn.turn : fallbackTurn
+  return {
+    turn: number,
+    message: sanitizeMessage(turn.message),
+    replies: Array.isArray(turn.replies) ? turn.replies.map(sanitizeMessage).filter(Boolean) : [],
+    status: statusValue(turn.status),
+  }
+}
+
 function statusValue(value) {
   const status = textValue(value).trim()
   return STATUSES.has(status) ? status : "unknown"
@@ -229,11 +316,16 @@ function statusValue(value) {
 
 function errorResult(error) {
   const code = textValue(error?.code).trim() || "bridge_error"
-  const message = error?.message
+  const rawMessage = error?.message
     ? textValue(error.message).trim()
     : typeof error === "string" && error.trim()
       ? error.trim()
       : "未知错误"
+  const message = rawMessage
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*at\s/.test(line))
+    .join("\n")
+    .trim()
   return { ok: false, error: { code, message: message || "未知错误" } }
 }
 
@@ -286,11 +378,25 @@ export function createMinTools({
 } = {}) {
   requireFunctions(
     conversations,
-    ["listConversations", "readConversation", "latestAssistantMessage", "sendMessage"],
+    [
+      "listConversations",
+      "readConversationTurns",
+      "latestAssistantMessage",
+      "sendMessage",
+      "listModels",
+    ],
     "conversations",
   )
-  requireFunctions(projects, ["ensureProject"], "projects")
+  requireFunctions(projects, ["ensureProject", "findProjectsByWorkspace"], "projects")
   const getSession = sessionGetter({ session, sessionFactory })
+
+  async function listConversations(activeSession, options) {
+    const value = await conversations.listConversations(activeSession, options)
+    if (!Array.isArray(value)) {
+      throw invalidResponse("会话列表返回格式不正确")
+    }
+    return value.map(sanitizeConversation)
+  }
 
   return {
     project_ensure: tool("project_ensure", async (args) => {
@@ -312,29 +418,126 @@ export function createMinTools({
 
     conversation_list: tool("conversation_list", async (args) => {
       const projectId = idArg(args.project_id, "project_id")
-      const limit = limitArg(args.limit)
-      const conversationsValue = await conversations.listConversations(await getSession(), {
-        projectId,
-        limit,
-      })
-      if (!Array.isArray(conversationsValue)) {
-        throw invalidResponse("会话列表返回格式不正确")
+      const workspace = textArg(args.workspace, "workspace", { max: MAX_WORKSPACE_CHARS })
+      if (projectId && workspace) {
+        throw invalidArgument("workspace 与 project_id 不能同时使用")
       }
-      return { ok: true, conversations: conversationsValue.map(sanitizeConversation) }
+      const limit = limitArg(args.limit)
+      const activeSession = await getSession()
+
+      if (workspace) {
+        const found = await projects.findProjectsByWorkspace(activeSession, { workspace })
+        if (!found || !Array.isArray(found.projects)) {
+          throw invalidResponse("工作区项目返回格式不正确")
+        }
+        const projectIds = []
+        for (const project of found.projects) {
+          const id = textValue(project?.id ?? project?.project_id)
+          if (id && !projectIds.includes(id)) projectIds.push(id)
+        }
+        if (projectIds.length === 0) {
+          return { ok: true, conversations: [] }
+        }
+        return {
+          ok: true,
+          conversations: await listConversations(activeSession, { projectIds, limit }),
+        }
+      }
+
+      return {
+        ok: true,
+        conversations: await listConversations(activeSession, { projectId, limit }),
+      }
     }),
 
     conversation_messages: tool("conversation_messages", async (args) => {
       const conversationId = idArg(args.conversation_id, "conversation_id", { required: true })
-      const limit = limitArg(args.limit)
-      const read = await conversations.readConversation(await getSession(), conversationId)
-      if (!read || !Array.isArray(read.messages)) {
-        throw invalidResponse("会话消息返回格式不正确")
+      const turn = turnArg(args.turn, "turn")
+      const fromTurn = turnArg(args.from_turn, "from_turn")
+      const toTurn = turnArg(args.to_turn, "to_turn")
+      if (turn !== null && (fromTurn !== null || toTurn !== null || hasValue(args.limit))) {
+        throw invalidArgument("turn 不能与 from_turn、to_turn 或 limit 同时使用")
       }
-      const messages = read.messages
-        .slice(-limit)
-        .map(sanitizeMessageSummary)
-        .filter(Boolean)
-      return { ok: true, messages }
+      const limit = limitArg(args.limit)
+      if (fromTurn !== null && toTurn !== null) {
+        if (fromTurn > toTurn) throw invalidArgument("from_turn 不能大于 to_turn")
+        if (toTurn - fromTurn + 1 > MAX_LIMIT) {
+          throw invalidArgument(`单次最多读取 ${MAX_LIMIT} 轮`)
+        }
+      }
+
+      const data = await conversations.readConversationTurns(await getSession(), conversationId)
+      if (!data || !Array.isArray(data.turns)) {
+        throw invalidResponse("会话轮次返回格式不正确")
+      }
+      const turns = data.turns
+        .map((item, index) => sanitizeTurn(item, index + 1))
+        .sort((left, right) => left.turn - right.turn)
+
+      if (turn !== null) {
+        const found = turns.find((item) => item.turn === turn)
+        if (!found) {
+          throw Object.assign(new Error(`第 ${turn} 轮不存在`), { code: "turn_not_found" })
+        }
+        return {
+          ok: true,
+          conversation_id: conversationId,
+          turn,
+          status: found.status,
+          message: found.message,
+          replies: found.replies,
+        }
+      }
+
+      if (turns.length === 0) {
+        return {
+          ok: true,
+          turns: [],
+          total_turns: 0,
+          from_turn: 0,
+          to_turn: 0,
+          has_more_before: false,
+          has_more_after: false,
+        }
+      }
+
+      const firstTurn = turns[0].turn
+      const lastTurn = turns.at(-1).turn
+      let windowFrom
+      let windowTo
+      if (fromTurn !== null && toTurn !== null) {
+        windowFrom = fromTurn
+        windowTo = toTurn
+      } else if (fromTurn !== null) {
+        windowFrom = fromTurn
+        windowTo = Math.min(lastTurn, fromTurn + limit - 1)
+      } else if (toTurn !== null) {
+        windowTo = Math.min(toTurn, lastTurn)
+        windowFrom = Math.max(firstTurn, windowTo - limit + 1)
+      } else {
+        windowTo = lastTurn
+        windowFrom = Math.max(firstTurn, lastTurn - limit + 1)
+      }
+
+      const selected = turns.filter((item) => item.turn >= windowFrom && item.turn <= windowTo)
+      const selectedFrom = selected.length > 0 ? selected[0].turn : 0
+      const selectedTo = selected.length > 0 ? selected.at(-1).turn : 0
+      return {
+        ok: true,
+        turns: selected.map((item) => ({
+          turn: item.turn,
+          message_preview: previewText(item.message?.text),
+          reply_preview: replyPreview(item.replies),
+          reply_count: item.replies.length,
+          at: textValue(item.message?.at),
+          status: item.status,
+        })),
+        total_turns: turns.length,
+        from_turn: selectedFrom,
+        to_turn: selectedTo,
+        has_more_before: selected.length > 0 && selectedFrom > firstTurn,
+        has_more_after: selected.length > 0 && selectedTo < lastTurn,
+      }
     }),
 
     message_send: tool("message_send", async (args) => {
@@ -349,6 +552,14 @@ export function createMinTools({
       const model =
         textArg(args.model, "model", { max: MAX_MODEL_CHARS }) || DEFAULT_MODEL
       const effort = textArg(args.effort, "effort", { max: MAX_EFFORT_CHARS })
+      if (!conversationId && !projectId && !workspace) {
+        throw Object.assign(
+          new Error(
+            "新建会话需要工作区：请先创建任务工作目录，再把该目录的绝对路径传给 workspace；也可以传入已有 project_id。",
+          ),
+          { code: "workspace_required" },
+        )
+      }
       const sent = await conversations.sendMessage(await getSession(), {
         conversationId,
         projectId,
@@ -359,15 +570,14 @@ export function createMinTools({
       })
       const sentConversationId = textValue(sent?.conversation_id)
       const messageId = textValue(sent?.message_id)
-      const status = textValue(sent?.status)
-      if (!sentConversationId || !messageId || !status) {
-        throw invalidResponse("发送结果缺少会话、消息或状态")
+      if (!sentConversationId || !messageId) {
+        throw invalidResponse("发送结果缺少会话或消息")
       }
       return {
         ok: true,
         conversation_id: sentConversationId,
         message_id: messageId,
-        status,
+        status: "sent",
       }
     }),
 
@@ -384,6 +594,24 @@ export function createMinTools({
         ok: true,
         status: statusValue(latest.status),
         message: sanitizeMessage(latest.message),
+      }
+    }),
+
+    model_list: tool("model_list", async (args) => {
+      const refresh = booleanArg(args.refresh, "refresh")
+      const value = await conversations.listModels(await getSession(), { refresh })
+      if (!Array.isArray(value)) {
+        throw invalidResponse("模型列表返回格式不正确")
+      }
+      const models = value.map(sanitizeModel)
+      const defaultModel = models.find(
+        (model) => textValue(model.id).replace(/^doubao-/i, "") === DEFAULT_MODEL,
+      )
+      return {
+        ok: true,
+        default_model: DEFAULT_MODEL,
+        default_effort: defaultModel?.default_effort || "",
+        models,
       }
     }),
   }

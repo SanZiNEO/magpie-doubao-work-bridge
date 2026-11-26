@@ -306,7 +306,7 @@ test("readConversation handles content strings, empty block arrays and non-body 
   assert.deepEqual(messages.map((message) => message.role), ["user", "assistant", "assistant"])
   assert.equal(messages[0].text, "请做")
   assert.equal(messages[1].text, "旧正文")
-  assert.equal(messages[2].text, "最终正文")
+  assert.equal(messages[2].text, "中间正文\n\n最终正文")
   assert.deepEqual(messages[2].steps.map((step) => step.kind), [
     "tool",
     "file",

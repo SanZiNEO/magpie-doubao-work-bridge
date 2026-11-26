@@ -1,10 +1,13 @@
 import path from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { DesktopSession, userDataDirCandidates } from './vendor/auth/lib/session.mjs'
 import { importDesktop } from './vendor/auth/lib/desktop.mjs'
-import { listAccounts, loadAccount } from './vendor/auth/lib/vault.mjs'
+import { listAccounts, loadAccount, vaultRoot } from './vendor/auth/lib/vault.mjs'
 import { ProviderError } from './vendor/auth/lib/errors.mjs'
 
 let cachedSession = null
+const sessionsByUid = new Map()
 
 function pathKey(value) {
   const text = path.resolve(String(value || ''))
@@ -52,7 +55,101 @@ export function createDesktopImporter(importImpl = importDesktop) {
   }
 }
 
-export function createVaultImporter({ list = listAccounts, load = loadAccount } = {}) {
+export async function setActiveUid(uid, { root = vaultRoot() } = {}) {
+  const text = String(uid ?? '').trim()
+  if (!text) throw new ProviderError('当前账号缺少 uid。', 400, 'invalid_uid')
+  const directory = root
+  const file = path.join(directory, 'active.json')
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  const temp = path.join(directory, `active.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+  await writeFile(temp, JSON.stringify({ uid: text }), { mode: 0o600, flag: 'wx' })
+  await rename(temp, file)
+  try {
+    await chmod(file, 0o600)
+  } catch {
+    /* Windows 上不区分这类权限 */
+  }
+}
+
+export async function readActiveUid({ root = vaultRoot() } = {}) {
+  try {
+    const payload = JSON.parse(await readFile(path.join(root, 'active.json'), 'utf8'))
+    return String(payload?.uid ?? '').trim() || null
+  } catch {
+    return null
+  }
+}
+
+export async function resolveActiveUid({
+  list = listAccounts,
+  active = readActiveUid,
+  env = process.env,
+} = {}) {
+  const wanted = String(env?.DOUBAO_WORK_VAULT_UID ?? '').trim()
+  if (wanted) return wanted
+
+  const accounts = await list()
+  if (!Array.isArray(accounts) || !accounts.length) return null
+
+  const uids = [...new Set(accounts.map((item) => String(item?.uid ?? '').trim()).filter(Boolean))]
+  if (!uids.length) return null
+
+  const activeUid = String((await active()) ?? '').trim()
+  if (activeUid && uids.includes(activeUid)) return activeUid
+  if (uids.length === 1) return uids[0]
+
+  throw new ProviderError(
+    `保管库里有多个豆包工作账号，但没有选定当前账号：${uids.join('、')}。` +
+      '请重新登录要使用的账号，或设置 DOUBAO_WORK_VAULT_UID 指定 uid。',
+    409,
+    'account_ambiguous',
+    { retryable: false, uids },
+  )
+}
+
+export function sessionForBinding(
+  binding,
+  { fetcher = globalThis.fetch, importer, DesktopSessionClass = DesktopSession } = {},
+) {
+  const uid = String(binding?.uid ?? '').trim()
+  if (!uid) {
+    throw new ProviderError('账号凭据缺少 uid，请重新登录。', 401, 'invalid_binding', {
+      signIn: 'expired',
+    })
+  }
+
+  const cached = sessionsByUid.get(uid)
+  if (cached) return cached
+
+  const normalized = {
+    ...(binding || {}),
+    version: binding?.version ?? 1,
+    uid,
+    allowDesktopFallback: binding?.allowDesktopFallback === true,
+  }
+  const session = new DesktopSessionClass(normalized, {
+    fetcher,
+    ...(importer ? { importer } : {}),
+  })
+  sessionsByUid.set(uid, session)
+  return session
+}
+
+export function setDefaultSession(session) {
+  cachedSession = session ?? null
+  if (session?.uid) sessionsByUid.set(String(session.uid), session)
+}
+
+export function resetSessionCache() {
+  cachedSession = null
+  sessionsByUid.clear()
+}
+
+export function createVaultImporter({
+  list = listAccounts,
+  load = loadAccount,
+  resolve = resolveActiveUid,
+} = {}) {
   return async function vaultImporter() {
     const accounts = await list()
     if (!Array.isArray(accounts) || !accounts.length) {
@@ -60,9 +157,9 @@ export function createVaultImporter({ list = listAccounts, load = loadAccount } 
         retryable: false,
       })
     }
-    const wanted = String(process.env.DOUBAO_WORK_VAULT_UID || '').trim()
+    const wanted = await resolve()
     const account = wanted
-      ? accounts.find((item) => String(item.uid) === wanted)
+      ? accounts.find((item) => String(item.uid) === String(wanted))
       : accounts[0]
     if (!account) {
       throw new ProviderError(`保管库里没有账号 ${wanted}。`, 401, 'vault_account_missing', {
@@ -96,8 +193,18 @@ export async function getDefaultSession({
   fetcher = globalThis.fetch,
   importer,
   DesktopSessionClass = DesktopSession,
+  resolve = resolveActiveUid,
 } = {}) {
   if (cachedSession) return cachedSession
+
+  const uid = await resolve()
+  if (uid) {
+    cachedSession = sessionForBinding(
+      { version: 1, uid: String(uid), allowDesktopFallback: false },
+      { fetcher, importer, DesktopSessionClass },
+    )
+    return cachedSession
+  }
 
   cachedSession = new DesktopSessionClass(
     { version: 1, profile: 'auto', allowDesktopFallback: true },
